@@ -1,21 +1,78 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter, RouterLink } from 'vue-router'
 import MarkdownPreview from '../../components/MarkdownPreview.vue'
-import { refreshJobs, useJobs, exportStrategyDocument } from '../../composables/useJobs'
+import {
+  api,
+  refreshJobs,
+  useJobs,
+  exportStrategyDocument,
+} from '../../composables/useJobs'
+import { generationInFlightKey, withGenerationInFlight } from '../../composables/useGenerationInFlight'
+import {
+  loadMarketingDetailPackRecord,
+  saveMarketingDetailPackRecord,
+} from '../../lib/marketingDetailPackStorage'
+import { loadStrategyDraftRecord } from '../../lib/strategyDraftStorage'
+import { marketingPackResultToMarkdown } from '../../lib/marketingPackMarkdown'
+import { formatApiDateTime, formatSourceLabel } from '../../lib/formatApiDateTime'
 
 const route = useRoute()
 const router = useRouter()
 const { jobs } = useJobs()
+
+const genInFlight = generationInFlightKey()
 
 const selectedId = ref('')
 const draftMd = ref('')
 const draftMeta = ref(null)
 const viewMode = ref('render')
 const exportErr = ref('')
-const exportBusy = ref(false)
+const marketingErr = ref('')
+const marketingExportErr = ref('')
+const marketingResult = ref(null)
+/** 底部「预览」区：策略稿 vs 营销 Markdown（与导出同源） */
+const previewDoc = ref('strategy')
 
-const STORAGE_KEY = (id) => `ma_strategy_draft_${id}`
+const exportBusy = computed(() => {
+  const id = selectedId.value
+  if (!id) return false
+  return genInFlight.value.some((k) => String(k).startsWith(`export-strategy:${id}:`))
+})
+
+const marketingBusy = computed(() => {
+  const id = selectedId.value
+  if (!id) return false
+  return genInFlight.value.includes(`marketing-detail-pack:${id}`)
+})
+
+const marketingExportBusy = computed(() => {
+  const id = selectedId.value
+  if (!id) return false
+  return genInFlight.value.some((k) => String(k).startsWith(`export-marketing-pack:${id}:`))
+})
+
+function isMarketingExporting(fmt) {
+  const id = selectedId.value
+  if (!id) return false
+  return genInFlight.value.includes(`export-marketing-pack:${id}:${fmt}`)
+}
+
+function payloadForMarketing(lastRequest) {
+  if (!lastRequest || typeof lastRequest !== 'object') {
+    return { business_notes: '', strategy_decisions: {} }
+  }
+  const {
+    generator: _g,
+    business_notes: bn,
+    strategy_matrix_group: _mg,
+    ...rest
+  } = lastRequest
+  return {
+    business_notes: (bn || '').trim(),
+    strategy_decisions: rest,
+  }
+}
 
 const successJobs = computed(() =>
   [...jobs.value].filter((j) => j.status === 'success').sort((a, b) => b.id - a.id),
@@ -25,6 +82,21 @@ const selectedJob = computed(() =>
   successJobs.value.find((j) => String(j.id) === selectedId.value),
 )
 
+const draftGeneratedTime = computed(() => formatApiDateTime(draftMeta.value?.generated_at))
+
+const marketingTime = computed(() => formatApiDateTime(marketingResult.value?.generated_at))
+
+const marketingSourceText = computed(() => formatSourceLabel(marketingResult.value?.source))
+
+const marketingMd = computed(() => {
+  if (!marketingResult.value) return ''
+  try {
+    return marketingPackResultToMarkdown(marketingResult.value) || ''
+  } catch {
+    return ''
+  }
+})
+
 function loadDraft() {
   const id = selectedId.value
   if (!id) {
@@ -33,22 +105,32 @@ function loadDraft() {
     return
   }
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEY(id))
-    if (!raw) {
+    const o = loadStrategyDraftRecord(id)
+    if (!o) {
       draftMd.value = ''
       draftMeta.value = null
       return
     }
-    const o = JSON.parse(raw)
     draftMd.value = o.markdown || ''
     draftMeta.value = {
       keyword: o.keyword || '',
       generated_at: o.generated_at || '',
+      last_request: o.last_request || null,
     }
   } catch {
     draftMd.value = ''
     draftMeta.value = null
   }
+}
+
+function loadMarketingPack() {
+  const id = selectedId.value
+  if (!id) {
+    marketingResult.value = null
+    return
+  }
+  const rec = loadMarketingDetailPackRecord(id)
+  marketingResult.value = rec && typeof rec === 'object' ? rec : null
 }
 
 async function loadList() {
@@ -73,16 +155,93 @@ function downloadDraftMd() {
   URL.revokeObjectURL(u)
 }
 
+function downloadMarketingPackJson() {
+  if (!marketingResult.value || !selectedId.value) return
+  const blob = new Blob([JSON.stringify(marketingResult.value, null, 2)], {
+    type: 'application/json;charset=utf-8',
+  })
+  const u = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = u
+  a.download = `job_${selectedId.value}_marketing_detail_pack.json`
+  a.rel = 'noopener'
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(u)
+}
+
+async function exportMarketingPackFmt(fmt) {
+  if (!marketingResult.value || !selectedId.value) return
+  marketingExportErr.value = ''
+  const id = selectedId.value
+  const md = marketingPackResultToMarkdown(marketingResult.value)
+  if (!md.trim()) {
+    marketingExportErr.value = '无可导出的营销内容'
+    return
+  }
+  try {
+    await withGenerationInFlight(`export-marketing-pack:${id}:${fmt}`, async () => {
+      await exportStrategyDocument(id, md, fmt, 'marketing_detail')
+    })
+  } catch (e) {
+    marketingExportErr.value = String(e)
+  }
+}
+
+async function generateMarketingDetailPack() {
+  if (!draftMd.value || !selectedId.value) return
+  marketingErr.value = ''
+  marketingExportErr.value = ''
+  marketingResult.value = null
+  const id = selectedId.value
+  const { business_notes, strategy_decisions } = payloadForMarketing(
+    draftMeta.value?.last_request,
+  )
+  try {
+    await withGenerationInFlight(`marketing-detail-pack:${id}`, async () => {
+      const r = await api(`/api/jobs/${id}/marketing-detail-pack/`, {
+        method: 'POST',
+        body: JSON.stringify({
+          strategy_markdown: draftMd.value,
+          business_notes,
+          strategy_decisions,
+        }),
+      })
+      const text = await r.text()
+      if (!r.ok) {
+        try {
+          const j = JSON.parse(text)
+          marketingErr.value = j.detail || text
+        } catch {
+          marketingErr.value = text || `HTTP ${r.status}`
+        }
+        return
+      }
+      const body = JSON.parse(text)
+      marketingResult.value = body
+      try {
+        saveMarketingDetailPackRecord(id, body)
+      } catch {
+        /* 忽略存储失败 */
+      }
+      previewDoc.value = 'marketing'
+    })
+  } catch (e) {
+    marketingErr.value = String(e)
+  }
+}
+
 async function exportStrategyFmt(fmt) {
   if (!draftMd.value || !selectedId.value) return
   exportErr.value = ''
-  exportBusy.value = true
+  const id = selectedId.value
   try {
-    await exportStrategyDocument(selectedId.value, draftMd.value, fmt)
+    await withGenerationInFlight(`export-strategy:${id}:${fmt}`, async () => {
+      await exportStrategyDocument(id, draftMd.value, fmt)
+    })
   } catch (e) {
     exportErr.value = String(e)
-  } finally {
-    exportBusy.value = false
   }
 }
 
@@ -105,10 +264,36 @@ function syncSelectionFromRouteAndJobs() {
   }
 }
 
+function onStorageDraftSync(ev) {
+  const prefix = 'ma_strategy_draft_'
+  if (!ev.key || !ev.key.startsWith(prefix)) return
+  const jid = ev.key.slice(prefix.length)
+  if (jid === String(selectedId.value)) loadDraft()
+}
+
+function onStorageMarketingSync(ev) {
+  const prefix = 'ma_marketing_detail_pack_'
+  if (!ev.key || !ev.key.startsWith(prefix)) return
+  const jid = ev.key.slice(prefix.length)
+  if (jid === String(selectedId.value)) loadMarketingPack()
+}
+
 onMounted(async () => {
   await loadList()
   syncSelectionFromRouteAndJobs()
   loadDraft()
+  loadMarketingPack()
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', onStorageDraftSync)
+    window.addEventListener('storage', onStorageMarketingSync)
+  }
+})
+
+onUnmounted(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('storage', onStorageDraftSync)
+    window.removeEventListener('storage', onStorageMarketingSync)
+  }
 })
 
 watch(
@@ -119,12 +304,16 @@ watch(
     if (s !== selectedId.value) {
       selectedId.value = s
       loadDraft()
+      loadMarketingPack()
     }
   },
 )
 
 watch(selectedId, (id) => {
+  marketingExportErr.value = ''
+  previewDoc.value = 'strategy'
   loadDraft()
+  loadMarketingPack()
   const want = id ? String(id) : ''
   if (String(route.query.job || '') !== want) {
     router.replace({ path: '/jd/strategy-view', query: want ? { job: want } : {} })
@@ -137,6 +326,7 @@ watch(successJobs, (list) => {
   if (list.length) {
     selectedId.value = String(list[0].id)
     loadDraft()
+    loadMarketingPack()
   }
 })
 </script>
@@ -144,81 +334,128 @@ watch(successJobs, (list) => {
 <template>
   <div>
     <section class="ma-card">
-      <h2>策略稿预览</h2>
+      <h2>策略预览</h2>
       <p class="hint-top">
-        选择在<strong>策略生成</strong>页已生成过的任务查看文稿（保存在本浏览器会话内）。需要改决策请回到
-        <RouterLink to="/jd/strategy-build">策略生成</RouterLink>
-        重新提交。分析数据见
-        <RouterLink to="/jd/analysis-view">报告查看</RouterLink>。
+        文稿存于本机浏览器。改内容去
+        <RouterLink to="/jd/strategy-build">策略生成</RouterLink>；数据见
+        <RouterLink to="/jd/analysis-view">报告预览</RouterLink>。
       </p>
 
       <div class="toolbar">
         <label class="sel-label">任务</label>
-        <select v-model="selectedId" class="job-select">
-          <option value="" disabled>请选择任务</option>
-          <option v-for="j in successJobs" :key="j.id" :value="String(j.id)">
-            #{{ j.id }} · {{ j.keyword }} · {{ j.run_dir?.split(/[/\\]/).pop() || '' }}
-          </option>
-        </select>
-        <button
-          type="button"
-          class="ma-btn ma-btn-secondary"
-          :disabled="!draftMd"
-          @click="downloadDraftMd"
-        >
-          下载文稿
-        </button>
-        <button
-          type="button"
-          class="ma-btn ma-btn-secondary"
+        <div class="toolbar-task-select-wrap">
+          <el-select
+            v-model="selectedId"
+            class="jd-toolbar-el-select"
+            placeholder="请选择任务"
+            filterable
+            placement="bottom-start"
+          >
+            <el-option
+              v-for="j in successJobs"
+              :key="j.id"
+              :label="`${j.id} · ${j.keyword}`"
+              :value="String(j.id)"
+            />
+          </el-select>
+        </div>
+        <el-button :disabled="!draftMd" @click="downloadDraftMd">下载文稿</el-button>
+        <el-button
           :disabled="!draftMd || !selectedId || exportBusy"
           @click="exportStrategyFmt('docx')"
         >
           {{ exportBusy ? '导出中…' : '导出 Word' }}
-        </button>
-        <button
-          type="button"
-          class="ma-btn ma-btn-secondary"
+        </el-button>
+        <el-button
           :disabled="!draftMd || !selectedId || exportBusy"
           @click="exportStrategyFmt('pdf')"
         >
           导出 PDF
-        </button>
-        <button type="button" class="ma-btn ma-btn-primary" @click="goBuildSameJob">
-          去策略生成
-        </button>
+        </el-button>
+        <el-button type="primary" @click="goBuildSameJob">编辑策略</el-button>
+        <el-button
+          :disabled="!draftMd || !selectedId || marketingBusy"
+          @click="generateMarketingDetailPack"
+        >
+          {{ marketingBusy ? '营销内容生成中…' : '生成营销内容' }}
+        </el-button>
       </div>
 
-      <p v-if="draftMeta?.generated_at" class="meta-line ma-muted">
-        生成时间：{{ draftMeta.generated_at }}
+      <p
+        v-if="draftMeta?.generated_at"
+        class="meta-line ma-muted"
+        :title="draftGeneratedTime.title"
+      >
+        生成时间：{{ draftGeneratedTime.text }}
         <template v-if="draftMeta.keyword"> · 关键词：{{ draftMeta.keyword }}</template>
       </p>
       <p v-if="exportErr" class="ma-err">{{ exportErr }}</p>
-      <p v-if="selectedJob?.run_dir" class="run-dir-note ma-muted">
-        任务目录：<span class="run-dir-path">{{ selectedJob.run_dir }}</span>
-      </p>
-      <p v-if="!successJobs.length" class="ma-muted">暂无成功任务。</p>
-      <p v-else-if="selectedId && !draftMd" class="ma-muted empty-hint">
-        当前任务尚无已生成的策略稿。请先在「策略生成」填写并点击「生成并前往预览」。
-      </p>
-    </section>
+      <p v-if="marketingErr" class="ma-err">{{ marketingErr }}</p>
+      <p v-if="marketingExportErr" class="ma-err">{{ marketingExportErr }}</p>
+      <div v-if="marketingResult" class="marketing-pack-out">
+        <h3 class="marketing-pack-h">营销内容</h3>
+        <p class="ma-muted marketing-pack-meta" :title="marketingTime.title">
+          {{ marketingTime.text }}<template v-if="marketingSourceText"> · {{ marketingSourceText }}</template>
+        </p>
 
-    <section v-if="draftMd" class="ma-card preview-card">
-      <div class="preview-head">
-        <h2>预览</h2>
-        <div class="tabs">
-          <button type="button" :class="{ on: viewMode === 'render' }" @click="viewMode = 'render'">
-            渲染
-          </button>
-          <button type="button" :class="{ on: viewMode === 'raw' }" @click="viewMode = 'raw'">
-            原文
-          </button>
+        <div class="toolbar marketing-pack-actions">
+          <el-button
+            :disabled="!selectedId || marketingExportBusy || marketingBusy"
+            @click="downloadMarketingPackJson"
+          >
+            下载 JSON
+          </el-button>
+          <el-button
+            :disabled="!selectedId || marketingExportBusy || marketingBusy"
+            @click="exportMarketingPackFmt('docx')"
+          >
+            {{ isMarketingExporting('docx') ? '导出中…' : '营销内容导出 Word' }}
+          </el-button>
+          <el-button
+            :disabled="!selectedId || marketingExportBusy || marketingBusy"
+            @click="exportMarketingPackFmt('pdf')"
+          >
+            {{ isMarketingExporting('pdf') ? '导出中…' : '营销内容导出 PDF' }}
+          </el-button>
         </div>
       </div>
-      <div v-if="viewMode === 'render'" class="md-box">
-        <MarkdownPreview :source="draftMd" />
+      <p v-if="!successJobs.length" class="ma-muted">暂无成功任务。</p>
+      <p v-else-if="selectedId && !draftMd" class="ma-muted empty-hint">请先在「策略生成」里生成文稿。</p>
+    </section>
+
+    <section v-if="draftMd || marketingMd" class="ma-card preview-card">
+      <div class="preview-head">
+        <h2>预览</h2>
+        <el-radio-group
+          v-if="marketingMd"
+          v-model="previewDoc"
+          class="doc-doc-rg"
+        >
+          <el-radio-button value="strategy">策略稿</el-radio-button>
+          <el-radio-button value="marketing">营销内容</el-radio-button>
+        </el-radio-group>
+        <el-radio-group
+          v-model="viewMode"
+          class="ep-view-rg"
+          :class="{ 'ep-view-rg--end': !marketingMd }"
+        >
+          <el-radio-button value="render">渲染</el-radio-button>
+          <el-radio-button value="raw">原文</el-radio-button>
+        </el-radio-group>
       </div>
-      <pre v-else class="raw-md">{{ draftMd }}</pre>
+      <template v-if="previewDoc === 'strategy' && draftMd">
+        <div v-if="viewMode === 'render'" class="md-box">
+          <MarkdownPreview :source="draftMd" />
+        </div>
+        <pre v-else class="raw-md">{{ draftMd }}</pre>
+      </template>
+      <template v-else-if="previewDoc === 'marketing' && marketingMd">
+        <div v-if="viewMode === 'render'" class="md-box">
+          <MarkdownPreview :source="marketingMd" />
+        </div>
+        <pre v-else class="raw-md">{{ marketingMd }}</pre>
+      </template>
+      <p v-else class="ma-muted preview-fallback">请先生成策略或营销内容。</p>
     </section>
   </div>
 </template>
@@ -235,41 +472,14 @@ watch(successJobs, (list) => {
   color: #2563eb;
   font-weight: 500;
 }
-.toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.75rem;
-  margin-bottom: 0.75rem;
-}
-.sel-label {
-  font-size: 0.85rem;
-  font-weight: 500;
-  color: #374151;
-}
-.job-select {
-  flex: 1;
-  min-width: 220px;
-  padding: 0.5rem 0.65rem;
-  border-radius: 6px;
-  border: 1px solid #d1d5db;
-  font: inherit;
+.toolbar-task-select-wrap {
+  flex: 1 1 auto;
+  min-width: 10rem;
+  max-width: 20rem;
 }
 .meta-line {
   margin: 0.5rem 0 0;
   font-size: 0.82rem;
-}
-.run-dir-note {
-  margin: 0.5rem 0 0;
-  font-size: 0.8rem;
-  line-height: 1.5;
-}
-.run-dir-path {
-  display: block;
-  margin-top: 0.35rem;
-  font-size: 0.75rem;
-  word-break: break-all;
-  color: #475569;
 }
 .ma-muted {
   color: #64748b;
@@ -297,23 +507,19 @@ watch(successJobs, (list) => {
 .preview-head h2 {
   margin: 0;
 }
-.tabs {
-  display: flex;
-  gap: 0.35rem;
+.doc-doc-rg {
+  margin-right: auto;
+  flex-shrink: 0;
 }
-.tabs button {
-  border: 1px solid #e5e7eb;
-  background: #f9fafb;
-  padding: 0.35rem 0.85rem;
-  border-radius: 6px;
-  font-size: 0.85rem;
-  cursor: pointer;
-  color: #4b5563;
+.preview-fallback {
+  margin: 0;
+  font-size: 0.9rem;
 }
-.tabs button.on {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: #fff;
+.ep-view-rg {
+  flex-shrink: 0;
+}
+.ep-view-rg--end {
+  margin-left: auto;
 }
 .md-box {
   border: 1px solid #e5e7eb;
@@ -334,5 +540,39 @@ watch(successJobs, (list) => {
   background: #fafafa;
   border-radius: 8px;
   border: 1px solid #e5e7eb;
+}
+.marketing-pack-out {
+  margin-top: 1rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+.marketing-pack-h {
+  margin: 0 0 0.35rem;
+  font-size: 1rem;
+  color: #1e293b;
+}
+.marketing-pack-meta {
+  margin: 0 0 0.75rem;
+  font-size: 0.8rem;
+}
+.marketing-pack-disk {
+  margin: 0 0 0.65rem;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  max-width: 52rem;
+}
+.marketing-pack-disk code {
+  font-size: 0.85em;
+  background: #e2e8f0;
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+}
+.marketing-product-hint {
+  margin: 0.5rem 0 0;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  max-width: 52rem;
 }
 </style>

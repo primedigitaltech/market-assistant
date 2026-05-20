@@ -8,12 +8,38 @@ urlpatterns = [
         views.ReportConfigDefaultsView.as_view(),
         name="report-config-defaults",
     ),
+    path(
+        "strategy-config-defaults/",
+        views.StrategyConfigDefaultsView.as_view(),
+        name="strategy-config-defaults",
+    ),
     path("jobs/", views.JobListCreateView.as_view(), name="job-list-create"),
+    path("jobs/semiauto/", views.SemiAutoJobCreateView.as_view(), name="job-semiauto-create"),
+    path(
+        "jobs/<int:pk>/semiauto/confirm-login/",
+        views.SemiAutoConfirmLoginView.as_view(),
+        name="job-semiauto-confirm-login",
+    ),
+    path(
+        "jobs/<int:pk>/semiauto/restart-listen/",
+        views.SemiAutoRestartListenView.as_view(),
+        name="job-semiauto-restart-listen",
+    ),
+    path(
+        "jobs/<int:pk>/semiauto/stop/",
+        views.SemiAutoStopView.as_view(),
+        name="job-semiauto-stop",
+    ),
     path("jobs/<int:pk>/", views.JobDetailView.as_view(), name="job-detail"),
     path(
         "jobs/<int:pk>/cancel/",
         views.JobCancelView.as_view(),
         name="job-cancel",
+    ),
+    path(
+        "jobs/<int:pk>/resume/",
+        views.JobResumeView.as_view(),
+        name="job-resume",
     ),
     path("jobs/<int:pk>/download/", views.JobDownloadView.as_view(), name="job-download"),
     path("jobs/<int:pk>/preview/", views.JobPreviewView.as_view(), name="job-preview"),
@@ -43,6 +69,11 @@ urlpatterns = [
         name="job-dataset-merged",
     ),
     path(
+        "jobs/<int:pk>/dataset/search-llm-xlsx/",
+        views.JobDatasetSearchLlmXlsxView.as_view(),
+        name="job-dataset-search-llm-xlsx",
+    ),
+    path(
         "jobs/<int:pk>/export/",
         views.JobDatasetExportView.as_view(),
         name="job-dataset-export",
@@ -66,6 +97,11 @@ urlpatterns = [
         "jobs/<int:pk>/strategy-draft/",
         views.JobStrategyDraftView.as_view(),
         name="job-strategy-draft",
+    ),
+    path(
+        "jobs/<int:pk>/marketing-detail-pack/",
+        views.JobMarketingDetailPackView.as_view(),
+        name="job-marketing-detail-pack",
     ),
     path(
         "jobs/<int:pk>/export-document/",

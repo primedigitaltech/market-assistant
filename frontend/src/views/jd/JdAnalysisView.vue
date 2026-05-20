@@ -1,7 +1,127 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import MarkdownPreview from '../../components/MarkdownPreview.vue'
+
+/** 将结构化摘要转为非技术用户可读的条目（不出现 cr1 等字段名）。 */
+function pctShare(x) {
+  if (x == null || x === '') return '—'
+  const n = Number(x)
+  if (Number.isNaN(n)) return '—'
+  return `${(n * 100).toFixed(1)}%`
+}
+
+/** 集中度块：新键 first_share / top_three_combined_share，旧键 cr1 / cr3 */
+function concShare(block, key) {
+  if (!block || typeof block !== 'object') return null
+  const v0 = key === 'first' ? block.first_share : block.top_three_combined_share
+  if (v0 != null && v0 !== '') return v0
+  const legacy = key === 'first' ? block.cr1 : block.cr3
+  return legacy != null && legacy !== '' ? legacy : null
+}
+
+function briefHumanSummary(j) {
+  const rows = []
+  if (!j || typeof j !== 'object') return rows
+  if (j.keyword) rows.push({ label: '搜索关键词', value: String(j.keyword) })
+  if (j.batch_label) rows.push({ label: '批次', value: String(j.batch_label) })
+  const sc = j.scope
+  if (sc && typeof sc === 'object') {
+    if (sc.merged_sku_count != null)
+      rows.push({ label: '深入采集的商品款数（SKU）', value: String(sc.merged_sku_count) })
+    if (sc.comment_flat_rows != null)
+      rows.push({ label: '评价条数', value: String(sc.comment_flat_rows) })
+    if (sc.structure_source_rows != null)
+      rows.push({ label: '列表/结构统计所用行数', value: String(sc.structure_source_rows) })
+    if (sc.uses_pc_search_list_export === true)
+      rows.push({ label: '是否含搜索列表全量', value: '是' })
+  }
+  const conc = j.concentration
+  if (conc && typeof conc === 'object') {
+    const shops = conc.shops_from_list
+    if (shops && typeof shops === 'object') {
+      const cr1 = concShare(shops, 'first')
+      const cr3 = concShare(shops, 'top3')
+      if (shops.top_label && cr1 != null) {
+        rows.push({
+          label: '第一大店铺（占列表行比例）',
+          value: `${pctShare(cr1)} · ${shops.top_label}`,
+        })
+      }
+      if (cr3 != null) {
+        rows.push({
+          label: '前三大店铺合计（占列表行比例）',
+          value: pctShare(cr3),
+        })
+      }
+      const usb = shops.unique_sku_basis
+      if (usb && typeof usb === 'object' && usb.n_unique_skus != null) {
+        const u1 = concShare(usb, 'first')
+        const u3 = concShare(usb, 'top3')
+        if (usb.top_label && u1 != null) {
+          rows.push({
+            label: '第一大店铺（占去重 SKU 比例）',
+            value: `${pctShare(u1)} · ${usb.top_label} · 共 ${usb.n_unique_skus} 个 SKU`,
+          })
+        }
+        if (u3 != null) {
+          rows.push({
+            label: '前三大店铺合计（占去重 SKU）',
+            value: pctShare(u3),
+          })
+        }
+      }
+    }
+    const lb = conc.list_brand_field
+    if (lb && typeof lb === 'object') {
+      const l1 = concShare(lb, 'first')
+      const l3 = concShare(lb, 'top3')
+      if (lb.top_label && l1 != null) {
+        rows.push({
+          label: '第一大品牌（列表侧，按行）',
+          value: `${pctShare(l1)} · ${lb.top_label}`,
+        })
+      }
+      if (l3 != null) {
+        rows.push({
+          label: '前三大品牌合计（列表侧）',
+          value: pctShare(l3),
+        })
+      }
+    }
+    const db = conc.detail_brand_among_merged
+    if (db && typeof db === 'object') {
+      const d1 = concShare(db, 'first')
+      const d3 = concShare(db, 'top3')
+      if (db.top_label && d1 != null) {
+        rows.push({
+          label: '第一大品牌（深入样本）',
+          value: `${pctShare(d1)} · ${db.top_label}`,
+        })
+      }
+      if (d3 != null) {
+        rows.push({
+          label: '前三大品牌合计（深入样本）',
+          value: pctShare(d3),
+        })
+      }
+    }
+  }
+  const p = j.price_stats
+  if (p && typeof p === 'object' && p.n > 0) {
+    rows.push({ label: '价格统计·样本量', value: String(p.n) })
+    if (p.median != null)
+      rows.push({ label: '价格统计·中位数（元）', value: Number(p.median).toFixed(2) })
+    if (p.mean != null)
+      rows.push({ label: '价格统计·平均（元）', value: Number(p.mean).toFixed(2) })
+  }
+  const src = j.price_stats_source
+  if (src === 'pc_search_export_all_rows')
+    rows.push({ label: '价格统计·数据来源', value: '搜索列表全量' })
+  else if (src === 'keyword_pipeline_merged')
+    rows.push({ label: '价格统计·数据来源', value: '深入采集合并表' })
+  return rows
+}
 import {
   refreshJobs,
   useJobs,
@@ -10,12 +130,19 @@ import {
   previewUrl,
   jobCompetitorBriefUrl,
   downloadCompetitorBriefPack,
-  jobExportReportDocumentUrl,
+  exportReportDocument,
 } from '../../composables/useJobs'
 import {
   generationInFlightKey,
   withGenerationInFlight,
 } from '../../composables/useGenerationInFlight'
+import {
+  analysisBriefCacheKey,
+  analysisReportCacheKey,
+  persistAnalysisBrief,
+  persistAnalysisReportMd,
+} from '../../lib/analysisViewStorage'
+import { useJobStore } from '../../stores/jobs'
 
 const { jobs } = useJobs()
 const selectedId = ref('')
@@ -23,9 +150,36 @@ const reportMd = ref('')
 const err = ref('')
 const viewMode = ref('render')
 const briefJson = ref('')
+const briefData = ref(null)
 const briefErr = ref('')
 const briefCopyOk = ref(false)
 const packErr = ref('')
+const exportDocErr = ref('')
+
+const genInFlight = generationInFlightKey()
+const K_PREVIEW = 'preview-report:'
+const K_BRIEF = 'competitor-brief:'
+const K_PACK = 'brief-pack:'
+const K_EXPORT = 'export-report:'
+
+function isExporting(fmt) {
+  const id = selectedId.value
+  if (!id) return false
+  return genInFlight.value.includes(`${K_EXPORT}${id}:${fmt}`)
+}
+
+async function exportReportFmt(fmt) {
+  const id = selectedId.value
+  if (!id) return
+  exportDocErr.value = ''
+  await withGenerationInFlight(`${K_EXPORT}${id}:${fmt}`, async () => {
+    try {
+      await exportReportDocument(id, fmt)
+    } catch (e) {
+      exportDocErr.value = String(e?.message || e)
+    }
+  })
+}
 
 /** 将 Markdown 中的 report_assets 相对路径转为可访问的 API URL（在线预览插图） */
 function reportMdWithAssetUrls(md, jobId) {
@@ -40,26 +194,30 @@ const reportMdForPreview = computed(() =>
   reportMdWithAssetUrls(reportMd.value, selectedId.value),
 )
 
-const genInFlight = generationInFlightKey()
-const K_PREVIEW = 'preview-report:'
-const K_BRIEF = 'competitor-brief:'
-const K_PACK = 'brief-pack:'
 function genKeyMatches(prefix) {
   const id = selectedId.value
   if (!id) return false
-  return genInFlight.value === `${prefix}${id}`
+  return genInFlight.value.includes(`${prefix}${id}`)
 }
 const loading = computed(() => genKeyMatches(K_PREVIEW))
 const briefLoading = computed(() => genKeyMatches(K_BRIEF))
 const packLoading = computed(() => genKeyMatches(K_PACK))
 const viewInFlightOtherJobId = computed(() => {
-  const k = genInFlight.value
-  if (!k) return null
-  const i = k.lastIndexOf(':')
-  if (i < 0) return null
-  const jid = k.slice(i + 1)
-  if (jid === selectedId.value) return null
-  return jid
+  const sid = selectedId.value
+  if (!sid) return null
+  for (const k of genInFlight.value) {
+    let jid = null
+    if (k.startsWith(K_PREVIEW)) jid = k.slice(K_PREVIEW.length)
+    else if (k.startsWith(K_BRIEF)) jid = k.slice(K_BRIEF.length)
+    else if (k.startsWith(K_PACK)) jid = k.slice(K_PACK.length)
+    else if (k.startsWith(K_EXPORT)) {
+      const rest = k.slice(K_EXPORT.length)
+      const m = /^(\d+):/.exec(rest)
+      if (m) jid = m[1]
+    }
+    if (jid && jid !== sid) return jid
+  }
+  return null
 })
 
 const successJobs = computed(() =>
@@ -69,6 +227,8 @@ const successJobs = computed(() =>
 const selectedJob = computed(() =>
   successJobs.value.find((j) => String(j.id) === selectedId.value),
 )
+
+const briefHumanRows = computed(() => briefHumanSummary(briefData.value))
 
 async function loadList() {
   try {
@@ -91,12 +251,13 @@ async function loadReport() {
         err.value = t
         if (r.status === 404) {
           err.value =
-            (t && t.length < 400 ? t : '报告文件不存在。') +
-            ' 若数据已在批次目录中，可到「报告生成」页点击「重新生成报告」（不重新爬取）。'
+            (t && t.length < 400 ? t : '报告文件不存在。') + ' 可在「报告生成」重算（不重新抓数）。'
         }
         return
       }
-      reportMd.value = await r.text()
+      const text = await r.text()
+      reportMd.value = text
+      persistAnalysisReportMd(id, text)
     } catch (e) {
       err.value = String(e)
     }
@@ -105,6 +266,7 @@ async function loadReport() {
 
 async function loadCompetitorBrief() {
   briefJson.value = ''
+  briefData.value = null
   briefErr.value = ''
   briefCopyOk.value = false
   const id = selectedId.value
@@ -118,12 +280,14 @@ async function loadCompetitorBrief() {
           const j = JSON.parse(text)
           briefErr.value = j.detail || text
         } catch {
-          briefErr.value = text || `HTTP ${r.status}`
+          briefErr.value = text || `请求失败（${r.status}）`
         }
         return
       }
       const j = JSON.parse(text)
+      briefData.value = j
       briefJson.value = JSON.stringify(j, null, 2)
+      persistAnalysisBrief(id, j)
     } catch (e) {
       briefErr.value = String(e)
     }
@@ -170,10 +334,35 @@ async function downloadBriefPack() {
   })
 }
 
-onMounted(loadList)
+function onAnalysisViewStorage(ev) {
+  if (!ev.key || ev.storageArea !== localStorage) return
+  const sid = selectedId.value
+  if (!sid) return
+  if (ev.key === analysisReportCacheKey(sid) && ev.newValue != null) {
+    reportMd.value = ev.newValue
+  }
+  if (ev.key === analysisBriefCacheKey(sid) && ev.newValue) {
+    try {
+      const j = JSON.parse(ev.newValue)
+      briefData.value = j
+      briefJson.value = JSON.stringify(j, null, 2)
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+onMounted(() => {
+  loadList()
+  window.addEventListener('storage', onAnalysisViewStorage)
+})
+onUnmounted(() => {
+  window.removeEventListener('storage', onAnalysisViewStorage)
+})
 
 watch(selectedId, async () => {
   briefJson.value = ''
+  briefData.value = null
   briefErr.value = ''
   packErr.value = ''
   const id = selectedId.value
@@ -182,8 +371,7 @@ watch(selectedId, async () => {
     const r = await api(`/api/jobs/${id}/`)
     if (r.ok) {
       const j = await r.json()
-      const idx = jobs.value.findIndex((x) => x.id === j.id)
-      if (idx >= 0) jobs.value[idx] = j
+      useJobStore().mergeJob(j)
     }
   } catch {
     /* ignore */
@@ -203,110 +391,113 @@ watch(
 <template>
   <div>
     <section class="ma-card">
-      <h2>分析报告查看</h2>
+      <h2>报告预览</h2>
       <p class="hint-top">
-        选择<strong>已成功</strong>的任务，在线阅读报告或下载。
-        流水线生成报告时会<strong>自动</strong>基于<strong>全部评价正文</strong>分块调用大模型扩展关注词，并写入统计图（PNG，见「二点五」章与简报包 <code>report_assets</code>）。
-        <strong>一键下载简报包</strong>含报告稿、统计图、结构化 JSON、要点摘录。
-        需要改规则或重算，请至
+        选成功任务即可阅读、导出或打包。改规则或重出稿见
         <RouterLink to="/jd/analysis-build">报告生成</RouterLink>。
       </p>
 
       <div class="toolbar">
         <label class="sel-label">任务</label>
-        <select v-model="selectedId" class="job-select">
-          <option value="" disabled>请选择任务</option>
-          <option v-for="j in successJobs" :key="j.id" :value="String(j.id)">
-            #{{ j.id }} · {{ j.keyword }} · {{ j.run_dir?.split(/[/\\]/).pop() || '' }}
-          </option>
-        </select>
-        <button type="button" class="ma-btn ma-btn-secondary" :disabled="!selectedId || loading" @click="loadReport">
+        <div class="toolbar-task-select-wrap">
+          <el-select
+            v-model="selectedId"
+            class="jd-toolbar-el-select"
+            placeholder="请选择任务"
+            filterable
+            placement="bottom-start"
+          >
+            <el-option
+              v-for="j in successJobs"
+              :key="j.id"
+              :label="`${j.id} · ${j.keyword}`"
+              :value="String(j.id)"
+            />
+          </el-select>
+        </div>
+        <el-button :disabled="!selectedId || loading" @click="loadReport">
           {{ loading ? '加载中…' : '重新加载报告' }}
-        </button>
-        <a
-          class="ma-btn ma-btn-secondary dl-link"
-          :class="{ disabled: !selectedId }"
-          :href="selectedId ? downloadUrl(selectedId, 'report') : '#'"
-          target="_blank"
+        </el-button>
+        <el-button
+          tag="a"
           rel="noreferrer"
+          target="_blank"
+          :href="selectedId ? downloadUrl(selectedId, 'report') : '#'"
+          :disabled="!selectedId"
           @click="(e) => { if (!selectedId) e.preventDefault() }"
         >
           下载报告
-        </a>
-        <a
-          class="ma-btn ma-btn-secondary dl-link"
-          :class="{ disabled: !selectedId }"
-          :href="selectedId ? jobExportReportDocumentUrl(selectedId, 'docx') : '#'"
-          target="_blank"
-          rel="noreferrer"
-          @click="(e) => { if (!selectedId) e.preventDefault() }"
+        </el-button>
+        <el-button
+          :disabled="!selectedId || isExporting('docx') || isExporting('pdf') || loading"
+          @click="exportReportFmt('docx')"
         >
-          导出 Word
-        </a>
-        <a
-          class="ma-btn ma-btn-secondary dl-link"
-          :class="{ disabled: !selectedId }"
-          :href="selectedId ? jobExportReportDocumentUrl(selectedId, 'pdf') : '#'"
-          target="_blank"
-          rel="noreferrer"
-          @click="(e) => { if (!selectedId) e.preventDefault() }"
+          {{ isExporting('docx') ? '导出中…' : '导出 Word' }}
+        </el-button>
+        <el-button
+          :disabled="!selectedId || isExporting('docx') || isExporting('pdf') || loading"
+          @click="exportReportFmt('pdf')"
         >
-          导出 PDF
-        </a>
-        <button
-          type="button"
-          class="ma-btn ma-btn-secondary"
+          {{ isExporting('pdf') ? '导出中…' : '导出 PDF' }}
+        </el-button>
+        <el-button
           :disabled="!selectedId || briefLoading || loading"
-          title="生成与报告相同统计口径的结构化数据"
+          title="加载与报告一致的数据摘要"
           @click="loadCompetitorBrief"
         >
-          {{ briefLoading ? '摘要加载中…' : '加载结构化摘要' }}
-        </button>
-        <button
-          type="button"
-          class="ma-btn ma-btn-primary"
+          {{ briefLoading ? '摘要加载中…' : '加载数据摘要' }}
+        </el-button>
+        <el-button
+          type="primary"
           :disabled="!selectedId || packLoading || loading || briefLoading"
-          title="ZIP：报告稿、结构化数据、要点摘录、说明"
+          title="报告、配图与数据打包下载"
           @click="downloadBriefPack"
         >
           {{ packLoading ? '打包中…' : '一键下载简报包' }}
-        </button>
+        </el-button>
       </div>
       <p v-if="viewInFlightOtherJobId" class="ma-warn-banner">
-        任务 #{{ viewInFlightOtherJobId }} 仍有请求进行中；当前页切换任务后若按钮已恢复，请等待该任务完成或返回对应任务查看。
-      </p>
-
-      <p v-if="selectedJob?.run_dir" class="run-dir-note ma-muted">
-        本任务输出目录（原始表格复核请至「库内数据浏览」）：<span class="run-dir-path">{{ selectedJob.run_dir }}</span>
+        任务 {{ viewInFlightOtherJobId }} 仍在处理中，请稍候或切回该任务。
       </p>
 
       <p v-if="briefErr" class="ma-err">{{ briefErr }}</p>
       <p v-if="packErr" class="ma-err">{{ packErr }}</p>
+      <p v-if="exportDocErr" class="ma-err">{{ exportDocErr }}</p>
       <p v-if="err" class="ma-err">{{ err }}</p>
-      <p v-if="!successJobs.length" class="ma-muted">暂无成功任务，请先在「搜索采集」跑通一条流水线。</p>
+      <p v-if="!successJobs.length" class="ma-muted">暂无成功任务，请先完成一次采集。</p>
     </section>
 
-    <section v-if="briefJson" class="ma-card preview-card">
+    <section v-if="briefData" class="ma-card preview-card">
       <div class="preview-head">
-        <h2>结构化竞品摘要</h2>
-        <div class="tabs">
-          <button type="button" class="ma-btn ma-btn-secondary brief-tool" @click="copyBriefJson">
-            {{ briefCopyOk ? '已复制' : '复制' }}
-          </button>
-          <button type="button" class="ma-btn ma-btn-secondary brief-tool" @click="downloadBriefJson">下载文件</button>
+        <h2>竞品数据摘要（机器整理）</h2>
+        <div class="brief-tool-row">
+          <el-button @click="copyBriefJson">
+            {{ briefCopyOk ? '已复制' : '复制原始数据' }}
+          </el-button>
+          <el-button @click="downloadBriefJson">下载数据文件</el-button>
         </div>
       </div>
-      <p class="hint-top brief-hint">与上方报告统计口径一致的数据汇总，可复制或下载给其它工具使用。</p>
-      <pre class="raw-md brief-json">{{ briefJson }}</pre>
+      <p class="hint-top brief-hint">与上文报告同源；可展开 JSON 或复制。</p>
+      <dl v-if="briefHumanRows.length" class="brief-dl">
+        <template v-for="(row, idx) in briefHumanRows" :key="idx">
+          <dt>{{ row.label }}</dt>
+          <dd>{{ row.value }}</dd>
+        </template>
+      </dl>
+      <p v-else class="ma-muted brief-hint">暂无摘要（数据可能不全）。</p>
+      <details class="brief-raw-wrap">
+        <summary>原始数据</summary>
+        <pre class="raw-md brief-json">{{ briefJson }}</pre>
+      </details>
     </section>
 
     <section v-if="reportMd" class="ma-card preview-card">
       <div class="preview-head">
         <h2>预览</h2>
-        <div class="tabs">
-          <button type="button" :class="{ on: viewMode === 'render' }" @click="viewMode = 'render'">渲染</button>
-          <button type="button" :class="{ on: viewMode === 'raw' }" @click="viewMode = 'raw'">原文</button>
-        </div>
+        <el-radio-group v-model="viewMode" class="ep-view-rg ep-view-rg--end">
+          <el-radio-button value="render">渲染</el-radio-button>
+          <el-radio-button value="raw">原文</el-radio-button>
+        </el-radio-group>
       </div>
       <div v-if="viewMode === 'render'" class="md-box">
         <MarkdownPreview :source="reportMdForPreview" />
@@ -328,35 +519,10 @@ watch(
   color: #2563eb;
   font-weight: 500;
 }
-.toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.75rem;
-  margin-bottom: 0.5rem;
-}
-.sel-label {
-  font-size: 0.85rem;
-  font-weight: 500;
-  color: #374151;
-}
-.job-select {
-  flex: 1;
-  min-width: 220px;
-  padding: 0.5rem 0.65rem;
-  border-radius: 6px;
-  border: 1px solid #d1d5db;
-  font: inherit;
-}
-.dl-link {
-  text-decoration: none;
-  display: inline-flex;
-  align-items: center;
-  box-sizing: border-box;
-}
-.dl-link.disabled {
-  pointer-events: none;
-  opacity: 0.5;
+.toolbar-task-select-wrap {
+  flex: 1 1 auto;
+  min-width: 10rem;
+  max-width: 20rem;
 }
 .preview-card {
   margin-top: 1rem;
@@ -372,23 +538,17 @@ watch(
 .preview-head h2 {
   margin: 0;
 }
-.tabs {
+.brief-tool-row {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.35rem;
+  align-items: center;
 }
-.tabs button {
-  border: 1px solid #e5e7eb;
-  background: #f9fafb;
-  padding: 0.35rem 0.85rem;
-  border-radius: 6px;
-  font-size: 0.85rem;
-  cursor: pointer;
-  color: #4b5563;
+.ep-view-rg {
+  flex-shrink: 0;
 }
-.tabs button.on {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: #fff;
+.ep-view-rg--end {
+  margin-left: auto;
 }
 .md-box {
   border: 1px solid #e5e7eb;
@@ -410,18 +570,6 @@ watch(
   border-radius: 8px;
   border: 1px solid #e5e7eb;
 }
-.run-dir-note {
-  margin: 0.85rem 0 0;
-  font-size: 0.8rem;
-  line-height: 1.5;
-}
-.run-dir-path {
-  display: block;
-  margin-top: 0.35rem;
-  font-size: 0.75rem;
-  word-break: break-all;
-  color: #475569;
-}
 .ma-muted {
   color: #64748b;
 }
@@ -435,14 +583,44 @@ watch(
   border: 1px solid #fcd34d;
   border-radius: 6px;
 }
-.brief-tool {
-  font-size: 0.85rem;
-  padding: 0.35rem 0.75rem;
-}
 .brief-hint {
   margin-top: -0.25rem;
 }
 .brief-json {
   max-height: min(50vh, 560px);
+}
+.brief-dl {
+  margin: 0.5rem 0 1rem;
+  display: grid;
+  grid-template-columns: minmax(10rem, 38%) 1fr;
+  gap: 0.35rem 1rem;
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+.brief-dl dt {
+  margin: 0;
+  font-weight: 600;
+  color: #374151;
+}
+.brief-dl dd {
+  margin: 0;
+  color: #1f2937;
+  word-break: break-word;
+}
+.brief-raw-wrap {
+  margin-top: 0.75rem;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  padding: 0.5rem 0.75rem;
+  background: #fafafa;
+}
+.brief-raw-wrap summary {
+  cursor: pointer;
+  font-size: 0.88rem;
+  color: #4b5563;
+  user-select: none;
+}
+.brief-raw-wrap .brief-json {
+  margin-top: 0.75rem;
 }
 </style>
